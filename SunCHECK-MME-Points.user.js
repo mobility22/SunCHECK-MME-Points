@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SunCHECK MME Points
 // @namespace    https://github.com/mobility22/SunCHECK-MME-Points
-// @version      0.7.0
+// @version      0.7.1
 // @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, scan all points and pick the one with planned dose > 2 Gy and a passing status that has the smallest |Relative Diff %|; if none passes, pick the best > 2 Gy point or restore the isocenter, and flag the row yellow. Never saves or submits.
 // @match        http://cnrrtrocperfx.rrt.ca.kp.org/*
 // @match        https://cnrrtrocperfx.rrt.ca.kp.org/*
@@ -45,7 +45,7 @@
 
   // ===================== CONFIG =====================
   const CONFIG = {
-    SCRIPT_VERSION: '0.7.0',
+    SCRIPT_VERSION: '0.7.1',
     TAG: '[SunCHECK MME]',
 
     THRESHOLD_GY: 2.0,
@@ -337,7 +337,7 @@
   const MODES = {
     auto: { label: 'Auto', tip: 'Scan all points; among passing points > 2 Gy pick the smallest |Relative Diff %| (tie: higher dose, then earlier).' },
     turbo: { label: 'Turbo', tip: 'Fast: keep the current point if it is passing and > 2 Gy, otherwise take the first passing point > 2 Gy in order.' },
-    pass: { label: 'Pass', tip: 'Loosen the 2 Gy limit: scan all points and pick the best passing point regardless of dose (smallest |Relative Diff %|, tie: higher dose, then earlier). If none passes, pick the best overall and flag yellow.' },
+    pass: { label: 'Pass', tip: 'Auto first: if any passing point is > 2 Gy, pick the best of those (smallest |Relative Diff %|, tie: higher dose, then earlier). Only if none is, drop the 2 Gy limit and pick the best passing point of any dose. If nothing passes at all, pick the best overall and flag yellow.' },
     max: { label: 'Max', tip: 'Research: scan all points and pick the highest Planned Dose regardless of pass/fail (tie: passing first, then smaller |Relative Diff %|, then earlier). Flagged yellow if it did not pass.' },
     reset: { label: 'Reset', tip: 'Set every beam back to its Default/Isocenter point and clear yellow highlights. Other points are not scanned.' },
   };
@@ -428,7 +428,7 @@
     if (!tr || !select) { log('row', i + 1, ': row lost'); boardResult(key, 'errors', {}); return 'errors'; }
 
     if (runMode === 'pass') {
-      return await finishPass(key, i, bestPass, bestAll, initialValue, fromShort);
+      return await finishPass(key, i, best, bestPass, bestAll, initialValue, fromShort);
     }
 
     if (runMode === 'max') {
@@ -487,18 +487,19 @@
     return r;
   }
 
-  // Pass mode: best passing option regardless of dose; if none passes, best overall and flag yellow.
-  async function finishPass(key, i, bestPass, bestAll, initialValue, fromShort) {
+  // Pass mode (v0.7.1): Tier 1 = best passing > 2 Gy (Auto rule); Tier 2 = no such point: best passing of any dose;
+  // Tier 3 = nothing passes: best overall and flag yellow.
+  async function finishPass(key, i, bestQual, bestPass, bestAll, initialValue, fromShort) {
     let tr = findRow(key);
     let select = selectOf(tr);
-    const target = bestPass || bestAll;
+    const target = bestQual || bestPass || bestAll;
     if (!target) { boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
     if (select.value !== target.value) {
       const res = await chooseAndWait(key, target.value);
       if (!res.ok) { log('row', i + 1, ': could not set the chosen point'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
     }
     tr = findRow(key);
-    if (bestPass) {
+    if (bestQual || bestPass) {
       setFlag(tr, false);
       if (!isPassing(tr)) { log('row', i + 1, ': final pass check failed'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
       const res2 = selectOf(tr).value === initialValue ? 'kept' : 'changed';
