@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SunCHECK MME Points
 // @namespace    https://github.com/mobility22/SunCHECK-MME-Points
-// @version      0.7.1
+// @version      0.8.0
 // @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, scan all points and pick the one with planned dose > 2 Gy and a passing status that has the smallest |Relative Diff %|; if none passes, pick the best > 2 Gy point or restore the isocenter, and flag the row yellow. Never saves or submits.
 // @match        http://cnrrtrocperfx.rrt.ca.kp.org/*
 // @match        https://cnrrtrocperfx.rrt.ca.kp.org/*
@@ -45,7 +45,7 @@
 
   // ===================== CONFIG =====================
   const CONFIG = {
-    SCRIPT_VERSION: '0.7.1',
+    SCRIPT_VERSION: '0.8.0',
     TAG: '[SunCHECK MME]',
 
     THRESHOLD_GY: 2.0,
@@ -240,15 +240,20 @@
     '#scmme-panel .scmme-mode:last-child{border-right:0}',
     '#scmme-panel .scmme-mode-active{background:#2e7d32;color:#fff}',
     '#scmme-panel .scmme-mode:disabled{opacity:.6;cursor:default}',
-    '#scmme-panel #scmme-auto-btn{flex:1;padding:7px 12px;font-size:14px;font-weight:bold;background:#2e7d32;color:#fff;border:0;border-radius:6px;cursor:pointer}',
+    '#scmme-panel #scmme-auto-btn{flex:1;padding:7px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;font-weight:bold;background:#2e7d32;color:#fff;border:0;border-radius:6px;cursor:pointer}',
     '#scmme-panel #scmme-auto-btn:disabled{background:#78909c;cursor:default}',
     '#scmme-panel .scmme-pills{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px}',
     '#scmme-panel .scmme-pill{padding:1px 7px;border-radius:10px;background:#eceff1;border:1px solid #cfd8dc}',
     '#scmme-panel .scmme-pill-alert{background:#fff59d;border-color:#fbc02d;font-weight:bold}',
     '#scmme-panel .scmme-status{color:#555;font-size:11px;margin-bottom:4px}',
     '#scmme-panel .scmme-list{max-height:min(460px, calc(100vh - 220px));overflow:auto;border-top:1px solid #e0e0e0}',
-    '#scmme-panel .scmme-item{display:grid;grid-template-columns:56px minmax(150px, 1.4fr) minmax(130px, 1fr) minmax(120px, auto);gap:12px;align-items:center;padding:5px 8px;border-bottom:1px solid #f0f0f0;cursor:pointer}',
+    '#scmme-panel .scmme-item{display:grid;grid-template-columns:22px 56px minmax(150px, 1.4fr) minmax(130px, 1fr) minmax(120px, auto);gap:12px;align-items:center;padding:5px 8px;border-bottom:1px solid #f0f0f0;cursor:pointer}',
     '#scmme-panel .scmme-item:hover{background:#f5f5f5}',
+    '#scmme-panel .scmme-lock{margin:0;cursor:pointer;width:15px;height:15px}',
+    '#scmme-panel .scmme-lockall{display:inline-flex;align-items:center;gap:4px;margin-left:10px;font-size:12px;cursor:pointer;user-select:none;white-space:nowrap}',
+    '#scmme-panel .scmme-lockall input{margin:0;cursor:pointer}',
+    '#scmme-panel .scmme-item-locked{opacity:.75}',
+    '#scmme-panel .scmme-b-locked{background:#eceff1;color:#546e7a;border-color:#b0bec5}',
     '#scmme-panel .scmme-item-flagged{background:#fffde7}',
     '#scmme-panel .scmme-beam{font-weight:bold}',
     '#scmme-panel .scmme-point{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -285,13 +290,19 @@
     ensureStyle();
     runModeLabel = MODES[mode].label;
     setStatus(runModeLabel + ' \u00b7 running\u2026');
-    const summary = { changed: 0, flagged: 0, kept: 0, errors: 0 };
+    const summary = { changed: 0, flagged: 0, kept: 0, errors: 0, locked: 0 };
     const flaggedKeys = [];
     try {
       const keys = beamRows().map((tr, i, rows) => rowKey(tr, rows));
       if (!keys.length) { setStatus('no beam rows found'); return; }
       boardRunStart(keys);
       for (let i = 0; i < keys.length; i++) {
+        if (isLocked(keys[i])) {
+          summary.locked++;
+          boardState.set(keyStr(keys[i]), { outcome: 'locked' });
+          renderBoard();
+          continue;
+        }
         try {
           const r = await processRow(keys[i], i);
           summary[r]++;
@@ -299,9 +310,9 @@
         } catch (e) { summary.errors++; log('row', i + 1, 'error', e && e.message); }
       }
       // Re-apply flags in case later row updates re-rendered earlier rows.
-      for (const k of flaggedKeys) setFlag(findRow(k), true);
+      for (const k of flaggedKeys) if (!isLocked(k)) setFlag(findRow(k), true);
       setStatus(runModeLabel + ' \u00b7 changed ' + summary.changed + ', flagged ' + summary.flagged + ', kept ' + summary.kept +
-        (summary.errors ? ', errors ' + summary.errors : '') + ' (not saved)');
+        (summary.errors ? ', errors ' + summary.errors : '') + (summary.locked ? ', locked ' + summary.locked : '') + ' (not saved)');
       boardRunEnd(summary);
       log('done', JSON.stringify(summary));
     } finally {
@@ -335,11 +346,11 @@
 
   // Modes: auto = smallest |Relative Diff %|; max = highest Planned Dose; turbo = first qualifying.
   const MODES = {
-    auto: { label: 'Auto', tip: 'Scan all points; among passing points > 2 Gy pick the smallest |Relative Diff %| (tie: higher dose, then earlier).' },
-    turbo: { label: 'Turbo', tip: 'Fast: keep the current point if it is passing and > 2 Gy, otherwise take the first passing point > 2 Gy in order.' },
-    pass: { label: 'Pass', tip: 'Auto first: if any passing point is > 2 Gy, pick the best of those (smallest |Relative Diff %|, tie: higher dose, then earlier). Only if none is, drop the 2 Gy limit and pick the best passing point of any dose. If nothing passes at all, pick the best overall and flag yellow.' },
-    max: { label: 'Max', tip: 'Research: scan all points and pick the highest Planned Dose regardless of pass/fail (tie: passing first, then smaller |Relative Diff %|, then earlier). Flagged yellow if it did not pass.' },
-    reset: { label: 'Reset', tip: 'Set every beam back to its Default/Isocenter point and clear yellow highlights. Other points are not scanned.' },
+    auto: { label: 'Auto', short: 'best pass >2 Gy', tip: 'Scan all points; among passing points > 2 Gy pick the smallest |Relative Diff %| (tie: higher dose, then earlier).' },
+    turbo: { label: 'Turbo', short: 'first pass >2 Gy', tip: 'Fast: keep the current point if it is passing and > 2 Gy, otherwise take the first passing point > 2 Gy in order.' },
+    pass: { label: 'Pass', short: 'Auto, then any pass', tip: 'Auto first: if any passing point is > 2 Gy, pick the best of those (smallest |Relative Diff %|, tie: higher dose, then earlier). Only if none is, drop the 2 Gy limit and pick the best passing point of any dose. If nothing passes at all, pick the best overall and flag yellow.' },
+    max: { label: 'Max', short: 'highest dose', tip: 'Research: scan all points and pick the highest Planned Dose regardless of pass/fail (tie: passing first, then smaller |Relative Diff %|, then earlier). Flagged yellow if it did not pass.' },
+    reset: { label: 'Reset', short: 'all to Isocenter', tip: 'Restore unlocked beams to Default/Isocenter and clear their yellow highlights. Locked beams are skipped. Other points are not scanned.' },
   };
   let mode = 'auto';
   function loadMode() {
@@ -548,6 +559,22 @@
   // ---------- UI: floating board ----------
   let statusEl = null;
   let boardEls = null;
+  const lockedKeys = new Set();   // keyStr of locked beams (skipped on Run)
+  let lockPlanSig = null;
+  let lockPassedOn = false;
+  function planSig() {
+    const rows = beamRows();
+    if (!rows.length) return null;
+    return location.pathname + location.search + location.hash + '|' + rows.map(beamName).join('\u0001');
+  }
+  function checkLockPlan() {
+    const sig = planSig();
+    if (sig == null) return;
+    if (lockPlanSig != null && sig !== lockPlanSig) { lockedKeys.clear(); lockPassedOn = false; boardState.clear(); }
+    lockPlanSig = sig;
+  }
+  const isLocked = key => lockedKeys.has(keyStr(key));
+
   const boardState = new Map();   // key string -> { outcome, from, reason }
   let runKeys = [];
   let lastBoardSig = null;
@@ -667,6 +694,29 @@
     b.title = 'Pick the first point with planned dose > ' + CONFIG.THRESHOLD_GY + ' Gy and a passing status for each beam. Nothing is saved.';
     b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); run(); }, true);
     actions.appendChild(b);
+    const lockAllLabel = document.createElement('label');
+    lockAllLabel.className = 'scmme-lockall';
+    lockAllLabel.title = 'Lock every beam that is currently passing, so Run only processes the failed ones. Uncheck to unlock all beams.';
+    const lockAll = document.createElement('input');
+    lockAll.type = 'checkbox';
+    lockAll.className = 'scmme-lockpassed';
+    lockAllLabel.appendChild(lockAll);
+    lockAllLabel.appendChild(document.createTextNode('Lock passed'));
+    lockAll.addEventListener('click', e => e.stopPropagation());
+    lockAll.addEventListener('change', e => {
+      e.stopPropagation();
+      if (running) { lockAll.checked = lockPassedOn; return; }
+      lockPassedOn = lockAll.checked;
+      if (lockPassedOn) {
+        const rows = beamRows();
+        rows.forEach((tr, i) => { if (isPassing(tr)) lockedKeys.add(keyStr(rowKey(tr, rows))); });
+      } else {
+        lockedKeys.clear();
+      }
+      lastBoardSig = null;
+      renderBoard();
+    });
+    actions.appendChild(lockAllLabel);
 
     const modes = document.createElement('div');
     modes.className = 'scmme-modes';
@@ -697,6 +747,7 @@
     const pillChanged = mkPill('Changed', 'scmme-pill-changed');
     const pillKept = mkPill('Kept', 'scmme-pill-kept');
     const pillFlagged = mkPill('Flagged', 'scmme-pill-flagged');
+    const pillLocked = mkPill('Locked', 'scmme-pill-locked');
 
     statusEl = document.createElement('div');
     statusEl.id = 'scmme-status';
@@ -715,7 +766,7 @@
     p.appendChild(body);
     document.body.appendChild(p);
 
-    boardEls = { panel: p, header, toggle, body, btn: b, modeBtns, pills, pillTotal, pillChanged, pillKept, pillFlagged, list };
+    boardEls = { panel: p, header, toggle, body, btn: b, modeBtns, pills, pillTotal, pillChanged, pillKept, pillFlagged, pillLocked, lockAll, list };
     makeDrag(header, p);
     restoreBoardPos(p);
     setCollapsed(lsGet(CONFIG.COLLAPSED_KEY) === '1');
@@ -745,17 +796,19 @@
   // Build/refresh the per-beam list. Before a run it shows the current state; during/after a run it shows outcomes.
   function renderBoard() {
     if (!boardEls) return;
+    checkLockPlan();
     const rows = beamRows();
     const list = boardEls.list;
     // Skip rebuilding when nothing changed (the board's own DOM updates would otherwise retrigger refreshes).
     const sig = rows.map((tr, i) => {
       const k = keyStr(rowKey(tr, rows));
-      return [beamName(tr), shortPointName(selectOf(tr)), plannedText(tr), String(relDiff(tr)), statusSig(tr), JSON.stringify(boardState.get(k) || null)].join('|');
+      return [beamName(tr), shortPointName(selectOf(tr)), plannedText(tr), String(relDiff(tr)), statusSig(tr), JSON.stringify(boardState.get(k) || null), lockedKeys.has(k) ? 'L' : ''].join('|');
     }).join('\n') + '#' + running;
     if (sig === lastBoardSig && list.childElementCount === rows.length) return;
     lastBoardSig = sig;
     list.textContent = '';
-    const counts = { changed: 0, kept: 0, flagged: 0 };
+    const counts = { changed: 0, kept: 0, flagged: 0, locked: 0 };
+    let nLocked = 0;
     rows.forEach((tr, i) => {
       const key = rowKey(tr, rows);
       const st = boardState.get(keyStr(key));
@@ -763,6 +816,22 @@
       const item = document.createElement('div');
       item.className = 'scmme-item';
       item.dataset.key = keyStr(key);
+      const locked = lockedKeys.has(keyStr(key));
+      if (locked) { nLocked++; item.classList.add('scmme-item-locked'); }
+      const lk = document.createElement('input');
+      lk.type = 'checkbox';
+      lk.className = 'scmme-lock';
+      lk.title = 'Lock beam (skip on Run)';
+      lk.checked = locked;
+      lk.disabled = running;
+      lk.addEventListener('click', e => e.stopPropagation());
+      lk.addEventListener('change', e => {
+        e.stopPropagation();
+        if (running) { lk.checked = locked; return; }
+        if (lk.checked) lockedKeys.add(keyStr(key)); else lockedKeys.delete(keyStr(key));
+        lastBoardSig = null;
+        renderBoard();
+      });
 
       const beam = document.createElement('span');
       beam.className = 'scmme-beam';
@@ -781,6 +850,10 @@
         pt.textContent = nowShort;
         badge.textContent = 'Checking\u2026';
         badge.classList.add('scmme-b-checking');
+      } else if (st && st.outcome === 'locked') {
+        pt.textContent = nowShort;
+        badge.textContent = 'Locked';
+        badge.classList.add('scmme-b-locked');
       } else if (st && st.outcome) {
         counts[st.outcome] = (counts[st.outcome] || 0) + 1;
         if (st.outcome === 'changed') {
@@ -809,7 +882,7 @@
       }
       item.title = 'Click to show this beam in the table';
       item.addEventListener('click', () => flashRow(findRow(key)));
-      item.appendChild(beam); item.appendChild(pt); item.appendChild(dose); item.appendChild(badge);
+      item.appendChild(lk); item.appendChild(beam); item.appendChild(pt); item.appendChild(dose); item.appendChild(badge);
       list.appendChild(item);
     });
     boardEls.pillTotal.textContent = String(rows.length);
@@ -817,6 +890,10 @@
     boardEls.pillKept.textContent = String(counts.kept);
     boardEls.pillFlagged.textContent = String(counts.flagged);
     boardEls.pillFlagged.parentElement.classList.toggle('scmme-pill-alert', counts.flagged > 0);
+    boardEls.pillLocked.textContent = String(nLocked);
+    boardEls.pillLocked.parentElement.style.display = nLocked ? '' : 'none';
+    boardEls.lockAll.checked = lockPassedOn;
+    boardEls.lockAll.disabled = running;
   }
 
   function setMode(m) {
@@ -825,7 +902,7 @@
     try { localStorage.setItem(CONFIG.MODE_KEY, m); } catch (e) { /* ignore */ }
     updateModeUi();
   }
-  const runLabel = () => 'Run ' + MODES[mode].label + (mode === 'reset' ? '' : ' (>' + CONFIG.THRESHOLD_GY + ' Gy)');
+  const runLabel = () => 'Run ' + MODES[mode].label + ' (' + MODES[mode].short + ')';
   function updateModeUi() {
     if (!boardEls) return;
     for (const m of Object.keys(boardEls.modeBtns)) {
@@ -834,6 +911,7 @@
       mb.setAttribute('aria-selected', m === mode ? 'true' : 'false');
       mb.disabled = running;
     }
+    if (boardEls.lockAll) boardEls.lockAll.disabled = running;
     if (!running) boardEls.btn.textContent = runLabel();
     boardEls.btn.title = MODES[mode].tip + ' Nothing is saved.';
   }
