@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SunCHECK MME Points
 // @namespace    https://github.com/mobility22/SunCHECK-MME-Points
-// @version      0.5.0
-// @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, pick the first point (option order) whose planned dose is > 2 Gy and whose status icon is passing; flag the row yellow if none. Never saves or submits.
+// @version      0.6.0
+// @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, scan all points and pick the one with planned dose > 2 Gy and a passing status that has the smallest |Relative Diff %|; if none passes, pick the best > 2 Gy point or restore the isocenter, and flag the row yellow. Never saves or submits.
 // @match        http://cnrrtrocperfx.rrt.ca.kp.org/*
 // @match        https://cnrrtrocperfx.rrt.ca.kp.org/*
 // @updateURL    https://raw.githubusercontent.com/mobility22/SunCHECK-MME-Points/main/SunCHECK-MME-Points.user.js
@@ -26,11 +26,13 @@
  *      | td.text-center Rel diff % | td.text-center Abs diff | td spacer
  *      | td.text-center MU/Fx planned | calc | diff % | td canvas.toleranceGraph | ...
  *
- * Rule (a point is meaningful only if BOTH hold: planned dose > 2 Gy AND td.status-col shows .status-icon.dc-passing):
- *   - Current point meaningful: leave the row alone (clear an earlier yellow flag) and go to the next beam.
- *   - Otherwise try the options in DOM order and stop at the FIRST meaningful point.
- *     A point with planned dose > 2 Gy that is not passing is skipped.
- *   - If no option is meaningful: restore the Default/Isocenter option and highlight the row yellow.
+ * Rule (v0.6.0: scan ALL RT Plan options of every beam and pick the best):
+ *   - Qualifying: planned dose > 2 Gy AND td.status-col shows .status-icon.dc-passing.
+ *   - Best = smallest |Relative Diff %| (3rd td.text-center after the select cell),
+ *     tie-breaker higher planned dose, then earlier RT Plan order.
+ *   - The initially selected point is scanned too: Kept if it is the best, Changed if another wins.
+ *   - No qualifying option, but some option > 2 Gy: select the best > 2 Gy option, flag yellow (>2 Gy failed).
+ *   - No option > 2 Gy at all: restore Default/Isocenter, flag yellow (no >2 Gy).
  *   - Nothing is saved or submitted.
  *
  * Conventions from mobility22/SunCHECK-HDR-Daily v1.24: native prototype value setter plus
@@ -43,7 +45,7 @@
 
   // ===================== CONFIG =====================
   const CONFIG = {
-    SCRIPT_VERSION: '0.5.0',
+    SCRIPT_VERSION: '0.6.0',
     TAG: '[SunCHECK MME]',
 
     THRESHOLD_GY: 2.0,
@@ -239,7 +241,7 @@
     '#scmme-panel .scmme-pill-alert{background:#fff59d;border-color:#fbc02d;font-weight:bold}',
     '#scmme-panel .scmme-status{color:#555;font-size:11px;margin-bottom:4px}',
     '#scmme-panel .scmme-list{max-height:260px;overflow:auto;border-top:1px solid #e0e0e0}',
-    '#scmme-panel .scmme-item{display:grid;grid-template-columns:44px 1fr 70px auto;gap:6px;align-items:center;padding:3px 4px;border-bottom:1px solid #f0f0f0;cursor:pointer}',
+    '#scmme-panel .scmme-item{display:grid;grid-template-columns:40px 1fr 112px auto;gap:6px;align-items:center;padding:3px 4px;border-bottom:1px solid #f0f0f0;cursor:pointer}',
     '#scmme-panel .scmme-item:hover{background:#f5f5f5}',
     '#scmme-panel .scmme-item-flagged{background:#fffde7}',
     '#scmme-panel .scmme-beam{font-weight:bold}',
@@ -300,6 +302,39 @@
     }
   }
 
+  // Relative Diff % cell: the 3rd td.text-center after the <td> holding the select
+  // (Planned, Calculated, [spacer], Relative Diff %).
+  function relDiffCell(tr) {
+    const sel = selectOf(tr);
+    const td = sel && sel.closest('td');
+    if (!td) return null;
+    let n = td.nextElementSibling, seen = 0;
+    while (n) {
+      if (n.matches(CONFIG.DOSE_CELL_SEL)) { seen++; if (seen === 3) return n; }
+      n = n.nextElementSibling;
+    }
+    return null;
+  }
+  function relDiff(tr) {
+    const c = tr && relDiffCell(tr);
+    if (!c) return null;
+    const m = norm(c.textContent).replace(/,/g, '').match(/[-+]?\d*\.?\d+/);
+    if (!m) return null;
+    const v = parseFloat(m[0]);
+    return Number.isFinite(v) ? v : null;
+  }
+
+  // Is candidate a better than candidate b?
+  // smallest |Relative Diff %|, then higher Planned Dose, then earlier RT Plan order.
+  function betterCandidate(a, b) {
+    if (!b) return true;
+    const ar = a.rel == null ? Infinity : Math.abs(a.rel);
+    const br = b.rel == null ? Infinity : Math.abs(b.rel);
+    if (ar !== br) return ar < br;
+    if (a.dose !== b.dose) return a.dose > b.dose;
+    return a.order < b.order;
+  }
+
   // Returns 'changed' | 'flagged' | 'kept' | 'errors'.
   async function processRow(key, i) {
     let tr = findRow(key);
@@ -310,35 +345,40 @@
 
     const initialValue = select.value;
     const fromShort = shortPointName(select);
-    const cur = plannedDose(tr);
-    if (cur == null) { log('row', i + 1, ': planned dose not readable'); return 'errors'; }
-    if (meaningful(tr)) { dbg('row', i + 1, 'current ok'); boardResult(key, 'kept', { from: fromShort }); return 'kept'; }
 
+    // Scan ALL RT Plan options.
     const values = candidateOptions(select).map(o => o.value);
-    let target = null;
-    let sawHighNotPassing = false;
-    for (const v of values) {
+    let best = null;
+    let bestHigh = null;   // best among options with planned dose > 2 Gy, passing or not
+    let scanErrors = 0;
+    for (let k = 0; k < values.length; k++) {
+      const v = values[k];
       tr = findRow(key); select = selectOf(tr);
-      if (!tr || !select) { log('row', i + 1, ': row lost'); return 'errors'; }
+      if (!tr || !select) { log('row', i + 1, ': row lost'); boardResult(key, 'errors', {}); return 'errors'; }
       if (select.value !== v) {
         const res = await chooseAndWait(key, v);
         tr = findRow(key);
-        if (!res.ok) { log('row', i + 1, ': could not select a candidate:', res.reason); continue; }
+        if (!res.ok) { log('row', i + 1, ': could not select a candidate:', res.reason); scanErrors++; continue; }
       }
-      dbg('row', i + 1, 'candidate dose', plannedDose(tr), 'passing', isPassing(tr));
-      const dCand = plannedDose(tr);
-      if (dCand != null && dCand > CONFIG.THRESHOLD_GY && !isPassing(tr)) sawHighNotPassing = true;
+      const dose = plannedDose(tr);
+      const passing = isPassing(tr);
+      const rel = relDiff(tr);
+      dbg('row', i + 1, 'candidate', k, 'dose', dose, 'passing', passing, 'rel', rel);
+      if (dose != null && dose > CONFIG.THRESHOLD_GY) {
+        const cand = { value: v, dose, rel, order: k };
+        if (betterCandidate(cand, bestHigh)) bestHigh = cand;
+        if (passing && betterCandidate(cand, best)) best = cand;
+      }
       boardLive(key);
-      if (meaningful(tr)) { target = v; break; }
     }
 
     tr = findRow(key); select = selectOf(tr);
-    if (!tr || !select) { log('row', i + 1, ': row lost'); return 'errors'; }
+    if (!tr || !select) { log('row', i + 1, ': row lost'); boardResult(key, 'errors', {}); return 'errors'; }
 
-    if (target != null) {
-      if (select.value !== target) {
-        const res = await chooseAndWait(key, target);
-        if (!res.ok) { log('row', i + 1, ': could not set final point'); return 'errors'; }
+    if (best != null) {
+      if (select.value !== best.value) {
+        const res = await chooseAndWait(key, best.value);
+        if (!res.ok) { log('row', i + 1, ': could not set final point'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
       }
       tr = findRow(key);
       if (!meaningful(tr)) { log('row', i + 1, ': final check failed'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
@@ -347,14 +387,25 @@
       return res2;
     }
 
-    // No option > threshold: restore Default/Isocenter and flag.
+    // No option is both > 2 Gy and passing: flag yellow.
+    if (bestHigh != null) {
+      // Case A: some option is > 2 Gy but none passed: still select the best > 2 Gy option.
+      if (select.value !== bestHigh.value) {
+        const res = await chooseAndWait(key, bestHigh.value);
+        if (!res.ok) log('row', i + 1, ': could not set the best > 2 Gy point');
+      }
+      setFlag(findRow(key), true);
+      boardResult(key, 'flagged', { from: fromShort, reason: '>2 Gy failed' });
+      return 'flagged';
+    }
+    // Case B: no option is > 2 Gy: restore Default/Isocenter.
     const iso = isoOption(select, initialValue);
     if (iso && select.value !== iso.value) {
       const res = await chooseAndWait(key, iso.value);
       if (!res.ok) log('row', i + 1, ': could not restore the default point');
     }
     setFlag(findRow(key), true);
-    boardResult(key, 'flagged', { from: fromShort, reason: sawHighNotPassing ? '>2 Gy failed' : 'no >2 Gy' });
+    boardResult(key, 'flagged', { from: fromShort, reason: 'no >2 Gy' });
     return 'flagged';
   }
 
@@ -543,7 +594,7 @@
     // Skip rebuilding when nothing changed (the board's own DOM updates would otherwise retrigger refreshes).
     const sig = rows.map((tr, i) => {
       const k = keyStr(rowKey(tr, rows));
-      return [beamName(tr), shortPointName(selectOf(tr)), plannedText(tr), statusSig(tr), JSON.stringify(boardState.get(k) || null)].join('|');
+      return [beamName(tr), shortPointName(selectOf(tr)), plannedText(tr), String(relDiff(tr)), statusSig(tr), JSON.stringify(boardState.get(k) || null)].join('|');
     }).join('\n') + '#' + running;
     if (sig === lastBoardSig && list.childElementCount === rows.length) return;
     lastBoardSig = sig;
@@ -564,7 +615,8 @@
       pt.className = 'scmme-point';
       const dose = document.createElement('span');
       dose.className = 'scmme-dose';
-      dose.textContent = fmtDose(plannedDose(tr));
+      const rd = relDiff(tr);
+      dose.textContent = fmtDose(plannedDose(tr)) + (rd == null ? '' : ' · ' + rd.toFixed(1) + '%');
       const badge = document.createElement('span');
       badge.className = 'scmme-badge';
 
