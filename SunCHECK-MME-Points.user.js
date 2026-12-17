@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SunCHECK MME Points
 // @namespace    https://github.com/mobility22/SunCHECK-MME-Points
-// @version      0.6.0
+// @version      0.7.0
 // @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, scan all points and pick the one with planned dose > 2 Gy and a passing status that has the smallest |Relative Diff %|; if none passes, pick the best > 2 Gy point or restore the isocenter, and flag the row yellow. Never saves or submits.
 // @match        http://cnrrtrocperfx.rrt.ca.kp.org/*
 // @match        https://cnrrtrocperfx.rrt.ca.kp.org/*
@@ -45,7 +45,7 @@
 
   // ===================== CONFIG =====================
   const CONFIG = {
-    SCRIPT_VERSION: '0.6.0',
+    SCRIPT_VERSION: '0.7.0',
     TAG: '[SunCHECK MME]',
 
     THRESHOLD_GY: 2.0,
@@ -76,6 +76,7 @@
     FLASH_CLASS: 'scmme-flash',
     POS_KEY: 'scmme-board-pos',
     COLLAPSED_KEY: 'scmme-board-collapsed',
+    MODE_KEY: 'scmme-mode',
     FLAG_CLASS: 'scmme-flag',
     HIGHLIGHT: '#fff59d',
     DEBUG: false
@@ -227,21 +228,26 @@
 
 
   const BOARD_CSS = [
-    '#scmme-panel.scmme-board{position:fixed;right:12px;bottom:12px;z-index:99999;width:380px;max-width:calc(100vw - 16px);',
+    '#scmme-panel.scmme-board{position:fixed;right:12px;bottom:12px;z-index:99999;width:500px;max-width:calc(100vw - 16px);',
     'background:#fff;color:#222;font:12px/1.35 sans-serif;border:1px solid #2e7d32;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.35);overflow:hidden}',
     '#scmme-panel .scmme-header{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;background:#2e7d32;color:#fff;',
     'font-weight:bold;font-size:13px;cursor:move;user-select:none;touch-action:none}',
     '#scmme-panel .scmme-toggle{margin-left:8px;width:24px;height:22px;line-height:18px;border:1px solid #fff;border-radius:4px;background:transparent;color:#fff;font-weight:bold;cursor:pointer;padding:0}',
     '#scmme-panel .scmme-body{padding:8px}',
     '#scmme-panel .scmme-actions{display:flex;gap:6px;margin-bottom:6px}',
+    '#scmme-panel .scmme-modes{display:flex;margin-bottom:6px;border:1px solid #2e7d32;border-radius:6px;overflow:hidden}',
+    '#scmme-panel .scmme-mode{flex:1;padding:4px 6px;font-size:12px;font-weight:bold;background:#fff;color:#2e7d32;border:0;border-right:1px solid #2e7d32;cursor:pointer}',
+    '#scmme-panel .scmme-mode:last-child{border-right:0}',
+    '#scmme-panel .scmme-mode-active{background:#2e7d32;color:#fff}',
+    '#scmme-panel .scmme-mode:disabled{opacity:.6;cursor:default}',
     '#scmme-panel #scmme-auto-btn{flex:1;padding:7px 12px;font-size:14px;font-weight:bold;background:#2e7d32;color:#fff;border:0;border-radius:6px;cursor:pointer}',
     '#scmme-panel #scmme-auto-btn:disabled{background:#78909c;cursor:default}',
     '#scmme-panel .scmme-pills{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px}',
     '#scmme-panel .scmme-pill{padding:1px 7px;border-radius:10px;background:#eceff1;border:1px solid #cfd8dc}',
     '#scmme-panel .scmme-pill-alert{background:#fff59d;border-color:#fbc02d;font-weight:bold}',
     '#scmme-panel .scmme-status{color:#555;font-size:11px;margin-bottom:4px}',
-    '#scmme-panel .scmme-list{max-height:260px;overflow:auto;border-top:1px solid #e0e0e0}',
-    '#scmme-panel .scmme-item{display:grid;grid-template-columns:40px 1fr 112px auto;gap:6px;align-items:center;padding:3px 4px;border-bottom:1px solid #f0f0f0;cursor:pointer}',
+    '#scmme-panel .scmme-list{max-height:min(460px, calc(100vh - 220px));overflow:auto;border-top:1px solid #e0e0e0}',
+    '#scmme-panel .scmme-item{display:grid;grid-template-columns:56px minmax(150px, 1.4fr) minmax(130px, 1fr) minmax(120px, auto);gap:12px;align-items:center;padding:5px 8px;border-bottom:1px solid #f0f0f0;cursor:pointer}',
     '#scmme-panel .scmme-item:hover{background:#f5f5f5}',
     '#scmme-panel .scmme-item-flagged{background:#fffde7}',
     '#scmme-panel .scmme-beam{font-weight:bold}',
@@ -271,12 +277,14 @@
 
   // ---------- main ----------
   let running = false;
+  let runModeLabel = 'Auto';
 
   async function run() {
     if (running) return;
     running = true;
     ensureStyle();
-    setStatus('running\u2026');
+    runModeLabel = MODES[mode].label;
+    setStatus(runModeLabel + ' \u00b7 running\u2026');
     const summary = { changed: 0, flagged: 0, kept: 0, errors: 0 };
     const flaggedKeys = [];
     try {
@@ -292,12 +300,13 @@
       }
       // Re-apply flags in case later row updates re-rendered earlier rows.
       for (const k of flaggedKeys) setFlag(findRow(k), true);
-      setStatus('changed ' + summary.changed + ', flagged ' + summary.flagged + ', kept ' + summary.kept +
+      setStatus(runModeLabel + ' \u00b7 changed ' + summary.changed + ', flagged ' + summary.flagged + ', kept ' + summary.kept +
         (summary.errors ? ', errors ' + summary.errors : '') + ' (not saved)');
       boardRunEnd(summary);
       log('done', JSON.stringify(summary));
     } finally {
       running = false;
+      updateModeUi();
       syncPanelSoon();
     }
   }
@@ -324,12 +333,33 @@
     return Number.isFinite(v) ? v : null;
   }
 
-  // Is candidate a better than candidate b?
-  // smallest |Relative Diff %|, then higher Planned Dose, then earlier RT Plan order.
-  function betterCandidate(a, b) {
+  // Modes: auto = smallest |Relative Diff %|; max = highest Planned Dose; turbo = first qualifying.
+  const MODES = {
+    auto: { label: 'Auto', tip: 'Scan all points; among passing points > 2 Gy pick the smallest |Relative Diff %| (tie: higher dose, then earlier).' },
+    turbo: { label: 'Turbo', tip: 'Fast: keep the current point if it is passing and > 2 Gy, otherwise take the first passing point > 2 Gy in order.' },
+    pass: { label: 'Pass', tip: 'Loosen the 2 Gy limit: scan all points and pick the best passing point regardless of dose (smallest |Relative Diff %|, tie: higher dose, then earlier). If none passes, pick the best overall and flag yellow.' },
+    max: { label: 'Max', tip: 'Research: scan all points and pick the highest Planned Dose regardless of pass/fail (tie: passing first, then smaller |Relative Diff %|, then earlier). Flagged yellow if it did not pass.' },
+    reset: { label: 'Reset', tip: 'Set every beam back to its Default/Isocenter point and clear yellow highlights. Other points are not scanned.' },
+  };
+  let mode = 'auto';
+  function loadMode() {
+    let m = null;
+    try { m = localStorage.getItem(CONFIG.MODE_KEY); } catch (e) { m = null; }
+    mode = MODES[m] ? m : 'auto';
+  }
+
+  // Is candidate a better than candidate b, according to the ranking of `rank` ('max' or 'auto')?
+  function betterCandidate(a, b, rank) {
     if (!b) return true;
     const ar = a.rel == null ? Infinity : Math.abs(a.rel);
     const br = b.rel == null ? Infinity : Math.abs(b.rel);
+    if (rank === 'max') {
+      // highest Planned Dose, then passing before failing, then smallest |Relative Diff %|, then earlier order
+      if (a.dose !== b.dose) return a.dose > b.dose;
+      if (!!a.passing !== !!b.passing) return !!a.passing;
+      if (ar !== br) return ar < br;
+      return a.order < b.order;
+    }
     if (ar !== br) return ar < br;
     if (a.dose !== b.dose) return a.dose > b.dose;
     return a.order < b.order;
@@ -345,11 +375,23 @@
 
     const initialValue = select.value;
     const fromShort = shortPointName(select);
+    const runMode = mode;
+    if (runMode === 'reset') return await finishReset(key, i, select, initialValue, fromShort);
+    const rank = runMode === 'max' ? 'max' : 'auto';   // turbo fallback ranks like auto
 
-    // Scan ALL RT Plan options.
+    // Turbo: if the current point already qualifies, keep it without scanning.
+    if (runMode === 'turbo' && meaningful(tr)) {
+      boardResult(key, 'kept', { from: fromShort });
+      return 'kept';
+    }
+
+    // Scan RT Plan options (Turbo stops at the first qualifying one).
     const values = candidateOptions(select).map(o => o.value);
     let best = null;
     let bestHigh = null;   // best among options with planned dose > 2 Gy, passing or not
+    let bestAny = null;    // Max mode: highest planned dose among all options, regardless of status
+    let bestPass = null;   // Pass mode: best passing option regardless of dose
+    let bestAll = null;    // Pass mode: best option overall
     let scanErrors = 0;
     for (let k = 0; k < values.length; k++) {
       const v = values[k];
@@ -364,16 +406,35 @@
       const passing = isPassing(tr);
       const rel = relDiff(tr);
       dbg('row', i + 1, 'candidate', k, 'dose', dose, 'passing', passing, 'rel', rel);
+      if (runMode === 'pass') {
+        const pc = { value: v, dose: dose == null ? -Infinity : dose, rel, order: k };
+        if (betterCandidate(pc, bestAll, 'auto')) bestAll = pc;
+        if (passing && betterCandidate(pc, bestPass, 'auto')) bestPass = pc;
+      }
+      if (runMode === 'max' && dose != null) {
+        const anyCand = { value: v, dose, rel, order: k, passing };
+        if (betterCandidate(anyCand, bestAny, 'max')) bestAny = anyCand;
+      }
       if (dose != null && dose > CONFIG.THRESHOLD_GY) {
         const cand = { value: v, dose, rel, order: k };
-        if (betterCandidate(cand, bestHigh)) bestHigh = cand;
-        if (passing && betterCandidate(cand, best)) best = cand;
+        if (betterCandidate(cand, bestHigh, rank)) bestHigh = cand;
+        if (passing && betterCandidate(cand, best, rank)) best = cand;
       }
       boardLive(key);
+      if (runMode === 'turbo' && best != null) break;
     }
 
     tr = findRow(key); select = selectOf(tr);
     if (!tr || !select) { log('row', i + 1, ': row lost'); boardResult(key, 'errors', {}); return 'errors'; }
+
+    if (runMode === 'pass') {
+      return await finishPass(key, i, bestPass, bestAll, initialValue, fromShort);
+    }
+
+    if (runMode === 'max') {
+      const r = await finishMax(key, i, bestAny, initialValue, fromShort);
+      return r;
+    }
 
     if (best != null) {
       if (select.value !== best.value) {
@@ -406,6 +467,80 @@
     }
     setFlag(findRow(key), true);
     boardResult(key, 'flagged', { from: fromShort, reason: 'no >2 Gy' });
+    return 'flagged';
+  }
+
+  // Reset mode: put every beam back on Default/Isocenter, clear yellow. No scanning.
+  async function finishReset(key, i, select, initialValue, fromShort) {
+    const iso = isoOption(select, null);
+    if (!iso) { log('row', i + 1, ': no Default/Isocenter option'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
+    if (select.value !== iso.value) {
+      const res = await chooseAndWait(key, iso.value);
+      if (!res.ok) { log('row', i + 1, ': could not set Default/Isocenter'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
+    }
+    const tr = findRow(key);
+    const sel = selectOf(tr);
+    if (!sel || sel.value !== iso.value) { log('row', i + 1, ': Default/Isocenter not selected'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
+    setFlag(tr, false);
+    const r = initialValue === iso.value ? 'kept' : 'changed';
+    boardResult(key, r, { from: fromShort });
+    return r;
+  }
+
+  // Pass mode: best passing option regardless of dose; if none passes, best overall and flag yellow.
+  async function finishPass(key, i, bestPass, bestAll, initialValue, fromShort) {
+    let tr = findRow(key);
+    let select = selectOf(tr);
+    const target = bestPass || bestAll;
+    if (!target) { boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
+    if (select.value !== target.value) {
+      const res = await chooseAndWait(key, target.value);
+      if (!res.ok) { log('row', i + 1, ': could not set the chosen point'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
+    }
+    tr = findRow(key);
+    if (bestPass) {
+      setFlag(tr, false);
+      if (!isPassing(tr)) { log('row', i + 1, ': final pass check failed'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
+      const res2 = selectOf(tr).value === initialValue ? 'kept' : 'changed';
+      boardResult(key, res2, { from: fromShort });
+      return res2;
+    }
+    setFlag(tr, true);
+    boardResult(key, 'flagged', { from: fromShort, reason: 'none passed' });
+    return 'flagged';
+  }
+
+  // Max mode (research): keep the overall highest-dose option; flag yellow unless it is > 2 Gy and passing.
+  async function finishMax(key, i, bestAny, initialValue, fromShort) {
+    let tr = findRow(key);
+    let select = selectOf(tr);
+    if (bestAny == null) {
+      // all doses unreadable: restore Default/Isocenter and flag
+      const iso = select && isoOption(select, initialValue);
+      if (iso && select.value !== iso.value) {
+        const res = await chooseAndWait(key, iso.value);
+        if (!res.ok) log('row', i + 1, ': could not restore the default point');
+      }
+      setFlag(findRow(key), true);
+      boardResult(key, 'flagged', { from: fromShort, reason: 'dose unreadable' });
+      return 'flagged';
+    }
+    if (select.value !== bestAny.value) {
+      const res = await chooseAndWait(key, bestAny.value);
+      if (!res.ok) { log('row', i + 1, ': could not set the max-dose point'); boardResult(key, 'errors', { from: fromShort }); return 'errors'; }
+    }
+    tr = findRow(key);
+    const dose = plannedDose(tr);
+    const passing = isPassing(tr);
+    if (dose != null && dose > CONFIG.THRESHOLD_GY && passing) {
+      setFlag(tr, false);
+      const res2 = selectOf(tr).value === initialValue ? 'kept' : 'changed';
+      boardResult(key, res2, { from: fromShort });
+      return res2;
+    }
+    setFlag(tr, true);
+    const reason = dose != null && dose > CONFIG.THRESHOLD_GY ? '>2 Gy failed' : '≤2 Gy';
+    boardResult(key, 'flagged', { from: fromShort, reason });
     return 'flagged';
   }
 
@@ -501,6 +636,7 @@
   function addPanel() {
     if (document.getElementById('scmme-panel')) return;
     ensureStyle();
+    loadMode();
     const p = document.createElement('div');
     p.id = 'scmme-panel';
     p.className = 'scmme-board';
@@ -531,6 +667,22 @@
     b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); run(); }, true);
     actions.appendChild(b);
 
+    const modes = document.createElement('div');
+    modes.className = 'scmme-modes';
+    modes.setAttribute('role', 'tablist');
+    const modeBtns = {};
+    for (const m of Object.keys(MODES)) {
+      const mb = document.createElement('button');
+      mb.type = 'button';
+      mb.className = 'scmme-mode';
+      mb.dataset.mode = m;
+      mb.textContent = MODES[m].label;
+      mb.title = MODES[m].tip;
+      mb.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); setMode(m); });
+      modes.appendChild(mb);
+      modeBtns[m] = mb;
+    }
+
     const pills = document.createElement('div');
     pills.className = 'scmme-pills';
     const mkPill = (label, cls) => {
@@ -548,11 +700,12 @@
     statusEl = document.createElement('div');
     statusEl.id = 'scmme-status';
     statusEl.className = 'scmme-status';
-    statusEl.textContent = 'Not saved';
+    statusEl.textContent = MODES[mode].label + ' \u00b7 Not saved';
 
     const list = document.createElement('div');
     list.className = 'scmme-list';
 
+    body.appendChild(modes);
     body.appendChild(actions);
     body.appendChild(pills);
     body.appendChild(statusEl);
@@ -561,10 +714,12 @@
     p.appendChild(body);
     document.body.appendChild(p);
 
-    boardEls = { panel: p, header, toggle, body, btn: b, pills, pillTotal, pillChanged, pillKept, pillFlagged, list };
+    boardEls = { panel: p, header, toggle, body, btn: b, modeBtns, pills, pillTotal, pillChanged, pillKept, pillFlagged, list };
     makeDrag(header, p);
     restoreBoardPos(p);
     setCollapsed(lsGet(CONFIG.COLLAPSED_KEY) === '1');
+    loadMode();
+    updateModeUi();
     window.addEventListener('resize', () => { if (p.style.left) placeBoard(p, parseFloat(p.style.left), parseFloat(p.style.top)); });
     renderBoard();
   }
@@ -663,15 +818,34 @@
     boardEls.pillFlagged.parentElement.classList.toggle('scmme-pill-alert', counts.flagged > 0);
   }
 
+  function setMode(m) {
+    if (running || !MODES[m]) return;
+    mode = m;
+    try { localStorage.setItem(CONFIG.MODE_KEY, m); } catch (e) { /* ignore */ }
+    updateModeUi();
+  }
+  const runLabel = () => 'Run ' + MODES[mode].label + (mode === 'reset' ? '' : ' (>' + CONFIG.THRESHOLD_GY + ' Gy)');
+  function updateModeUi() {
+    if (!boardEls) return;
+    for (const m of Object.keys(boardEls.modeBtns)) {
+      const mb = boardEls.modeBtns[m];
+      mb.classList.toggle('scmme-mode-active', m === mode);
+      mb.setAttribute('aria-selected', m === mode ? 'true' : 'false');
+      mb.disabled = running;
+    }
+    if (!running) boardEls.btn.textContent = runLabel();
+    boardEls.btn.title = MODES[mode].tip + ' Nothing is saved.';
+  }
+
   function boardRunStart(keys) {
     boardState.clear();
     runKeys = keys;
-    if (boardEls) { boardEls.btn.disabled = true; boardEls.btn.textContent = 'Running 0/' + keys.length + '...'; }
+    if (boardEls) { boardEls.btn.disabled = true; boardEls.btn.textContent = MODES[mode].label + ': running 0/' + keys.length + '...'; updateModeUi(); }
     renderBoard();
   }
   function boardChecking(key, i) {
     boardState.set(keyStr(key), { outcome: 'checking' });
-    if (boardEls) boardEls.btn.textContent = 'Running ' + (i + 1) + '/' + runKeys.length + '...';
+    if (boardEls) boardEls.btn.textContent = MODES[mode].label + ': running ' + (i + 1) + '/' + runKeys.length + '...';
     renderBoard();
   }
   function boardLive(key) { if (running) renderBoard(); }
@@ -680,7 +854,7 @@
     renderBoard();
   }
   function boardRunEnd(summary) {
-    if (boardEls) { boardEls.btn.disabled = false; boardEls.btn.textContent = 'Auto Points (>' + CONFIG.THRESHOLD_GY + ' Gy)'; }
+    if (boardEls) { boardEls.btn.disabled = false; updateModeUi(); }
     renderBoard();
   }
 
