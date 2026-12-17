@@ -1,0 +1,362 @@
+// ==UserScript==
+// @name         SunCHECK MME Points
+// @namespace    https://github.com/mobility22/SunCHECK-MME-Points
+// @version      0.4.0
+// @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, pick the first point (option order) whose planned dose is > 2 Gy and whose status icon is passing; flag the row yellow if none. Never saves or submits.
+// @match        http://cnrrtrocperfx.rrt.ca.kp.org/*
+// @match        https://cnrrtrocperfx.rrt.ca.kp.org/*
+// @updateURL    https://raw.githubusercontent.com/mobility22/SunCHECK-MME-Points/main/SunCHECK-MME-Points.user.js
+// @downloadURL  https://raw.githubusercontent.com/mobility22/SunCHECK-MME-Points/main/SunCHECK-MME-Points.user.js
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+/*
+ * v0.3.0 - matched to the real Points section:
+ *   #section_points > #pointDoseSummary (table.compositePointDose) and #summaryPOIForm (table.beamPointDose)
+ *   table.beamPointDose: EACH beam <tr> sits in its OWN <tbody> (table.beamPointDose > tbody > tr),
+ *   so rows are queried with "table.beamPointDose tbody tr" and updates are observed on the table itself.
+ *   The section also has button.apply and #summaryPOIFormHiddenSubmit: never clicked.
+ *
+ * Row DOM:
+ *   tr > td.status-col | td.point-dose-fieldname (beam name) | td (spacer)
+ *      | td > div.form-field > select.form-control.event-input.dicom-coordinates
+ *             > optgroup[label="RT Plan"] > option...   (Default/Isocenter first, then p2, p3, ...)
+ *      | td (spacer) | td.text-center  Planned dose (Gy) | td.text-center Calculated | td spacer
+ *      | td.text-center Rel diff % | td.text-center Abs diff | td spacer
+ *      | td.text-center MU/Fx planned | calc | diff % | td canvas.toleranceGraph | ...
+ *
+ * Rule (a point is meaningful only if BOTH hold: planned dose > 2 Gy AND td.status-col shows .status-icon.dc-passing):
+ *   - Current point meaningful: leave the row alone (clear an earlier yellow flag) and go to the next beam.
+ *   - Otherwise try the options in DOM order and stop at the FIRST meaningful point.
+ *     A point with planned dose > 2 Gy that is not passing is skipped.
+ *   - If no option is meaningful: restore the Default/Isocenter option and highlight the row yellow.
+ *   - Nothing is saved or submitted.
+ *
+ * Conventions from mobility22/SunCHECK-HDR-Daily v1.24: native prototype value setter plus
+ * bubbling input/change events; SPA changes watched by MutationObserver + hashchange/popstate
+ * + periodic check, debounced.
+ */
+
+(function () {
+  'use strict';
+
+  // ===================== CONFIG =====================
+  const CONFIG = {
+    SCRIPT_VERSION: '0.4.0',
+    TAG: '[SunCHECK MME]',
+
+    THRESHOLD_GY: 2.0,
+
+    SECTION_SEL: '#section_points',
+    BEAM_TABLE_SEL: 'table.beamPointDose',
+    COMPOSITE_TABLE_SEL: 'table.compositePointDose',
+    BEAM_ROW_SEL: 'table.beamPointDose tbody tr',
+    ROW_SELECT_SEL: 'select.dicom-coordinates',
+    BEAM_NAME_SEL: 'td.point-dose-fieldname span',
+    BEAM_NAME_CELL_SEL: 'td.point-dose-fieldname',
+    OPTGROUP_SEL: 'optgroup[label="RT Plan"]',
+    DOSE_CELL_SEL: 'td.text-center',
+    STATUS_CELL_SEL: 'td.status-col',
+    STATUS_ICON_SEL: 'td.status-col .status-icon',
+    PASSING_SEL: 'td.status-col .status-icon.dc-passing',
+    ISO_OPTION_RE: /\bdefault\b|\biso(center|centre)?\b/i,
+
+    // Waiting for the row to update after changing the select
+    UPDATE_WAIT_MS: 350,     // wait this long after each switch before reading dose + status
+                             // (dose and status icon can change at different times, and two points can show the same dose)
+    LATE_SETTLE_MS: 60,      // extra quiet time if something changed just before the wait ended
+    MAX_WAIT_MS: 1500,       // hard cap for the extra quiet time
+
+    GATE_DEBOUNCE_MS: 200,
+    GATE_INTERVAL_MS: 2000,
+
+    FLAG_CLASS: 'scmme-flag',
+    HIGHLIGHT: '#fff59d',
+    DEBUG: false
+  };
+  // ===================== END CONFIG =====================
+
+  const log = (...a) => console.log(CONFIG.TAG, ...a);
+  const dbg = (...a) => { if (CONFIG.DEBUG) console.log(CONFIG.TAG, ...a); };
+  const norm = s => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  const vis = el => !!el && el.offsetParent !== null;
+
+  // ---------- rows ----------
+  function beamTable() {
+    const scope = document.querySelector(CONFIG.SECTION_SEL) || document;
+    return scope.querySelector(CONFIG.BEAM_TABLE_SEL) || document.querySelector(CONFIG.BEAM_TABLE_SEL);
+  }
+  // Each beam row is in its own <tbody>: query all tbody rows of the beam table.
+  function beamRows() {
+    const table = beamTable();
+    const trs = table ? [...table.querySelectorAll('tbody tr')] : [...document.querySelectorAll(CONFIG.BEAM_ROW_SEL)];
+    return trs.filter(tr => tr.querySelector(CONFIG.ROW_SELECT_SEL) && tr.querySelector(CONFIG.BEAM_NAME_CELL_SEL));
+  }
+  const beamName = tr => norm((tr.querySelector(CONFIG.BEAM_NAME_SEL) || tr.querySelector(CONFIG.BEAM_NAME_CELL_SEL) || {}).textContent);
+  const selectOf = tr => (tr ? tr.querySelector(CONFIG.ROW_SELECT_SEL) : null);
+
+  // Identify a row by beam name + occurrence, so it can be found again if the framework replaces <tr>.
+  function rowKey(tr, rows) {
+    const name = beamName(tr);
+    let occ = 0;
+    for (const r of rows) { if (r === tr) break; if (beamName(r) === name) occ++; }
+    return { name, occ, index: rows.indexOf(tr) };
+  }
+  function findRow(key) {
+    const rows = beamRows();
+    let occ = 0;
+    for (const r of rows) {
+      if (beamName(r) === key.name) { if (occ === key.occ) return r; occ++; }
+    }
+    return rows[key.index] || null;
+  }
+
+  // Planned dose cell: first td.text-center after the td that holds the select.
+  function plannedCell(tr) {
+    const sel = selectOf(tr);
+    const td = sel && sel.closest('td');
+    if (!td) return null;
+    let n = td.nextElementSibling;
+    while (n) {
+      if (n.matches(CONFIG.DOSE_CELL_SEL)) return n;
+      n = n.nextElementSibling;
+    }
+    return null;
+  }
+  function plannedText(tr) {
+    const c = tr && plannedCell(tr);
+    return c ? norm(c.textContent) : '';
+  }
+  // Status signature: classes of the status icon (and its cell), to detect status updates.
+  function statusSig(tr) {
+    if (!tr) return '';
+    const cell = tr.querySelector(CONFIG.STATUS_CELL_SEL);
+    const icon = tr.querySelector(CONFIG.STATUS_ICON_SEL);
+    return (cell ? cell.className : '') + '#' + (icon ? icon.className : '') + '#' + (cell ? norm(cell.textContent) : '');
+  }
+  const isPassing = tr => !!(tr && tr.querySelector(CONFIG.PASSING_SEL));
+  function meaningful(tr) {
+    const d = plannedDose(tr);
+    return d != null && d > CONFIG.THRESHOLD_GY && isPassing(tr);
+  }
+
+  function plannedDose(tr) {
+    const t = plannedText(tr).replace(/,/g, '');
+    const m = t.match(/^[-+]?\d*\.?\d+(?:e[-+]?\d+)?/i);
+    if (!m) return null;
+    const v = parseFloat(m[0]);
+    return Number.isFinite(v) ? v : null;
+  }
+
+  // ---------- options ----------
+  function candidateOptions(select) {
+    const grp = select.querySelector(CONFIG.OPTGROUP_SEL);
+    const opts = grp ? [...grp.querySelectorAll('option')] : [...select.options];
+    return opts.filter(o => !o.disabled && String(o.value).trim() !== '');
+  }
+  function isoOption(select, fallbackValue) {
+    const opts = candidateOptions(select);
+    return opts.find(o => CONFIG.ISO_OPTION_RE.test(norm(o.textContent))) ||
+      opts.find(o => o.value === fallbackValue) || null;
+  }
+
+  // Same pattern as SunCHECK-HDR-Daily setVal(), for <select>.
+  function setNativeSelect(select, option) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    setter.call(select, option.value);
+    option.selected = true;
+    select.dispatchEvent(new Event('input', { bubbles: true }));
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  // ---------- waiting ----------
+  // Select option 'value' in the row identified by key and wait for the update.
+  // Always waits UPDATE_WAIT_MS (the planned dose and the status icon may update at different
+  // moments, and the new point may show the same dose), then requires LATE_SETTLE_MS of quiet
+  // in the dose text + status classes, up to MAX_WAIT_MS.
+  function chooseAndWait(key, value) {
+    return new Promise(resolve => {
+      const tr = findRow(key);
+      const select = selectOf(tr);
+      if (!select) { resolve({ ok: false, reason: 'select not found' }); return; }
+      const opt = [...select.options].find(o => o.value === value);
+      if (!opt) { resolve({ ok: false, reason: 'option not found' }); return; }
+      const before = plannedText(tr) + '|' + statusSig(tr);
+      const sigOf = r => plannedText(r) + '|' + statusSig(r);
+
+      const t0 = Date.now();
+      let lastTxt = null, lastChange = t0, done = false;
+      const targets = new Set();
+      const obs = new MutationObserver(() => check());
+      const watch = () => {
+        const r = findRow(key);
+        // Each row has its own tbody, so watch the whole beam table (subtree) as well as the row.
+        for (const t of [r, beamTable(), r && r.closest('table')]) {
+          if (t && !targets.has(t)) {
+            targets.add(t);
+            obs.observe(t, { childList: true, subtree: true, characterData: true, attributes: true });
+          }
+        }
+      };
+      const finish = res => { if (done) return; done = true; obs.disconnect(); clearInterval(iv); resolve(res); };
+      function check() {
+        watch();
+        const now = Date.now();
+        const r = findRow(key);
+        if (!r) { if (now - t0 >= CONFIG.MAX_WAIT_MS) finish({ ok: false, reason: 'row not found' }); return; }
+        const txt = sigOf(r);
+        if (txt !== lastTxt) { lastTxt = txt; lastChange = now; }
+        if (now - t0 < CONFIG.UPDATE_WAIT_MS) return;
+        if (now - lastChange >= CONFIG.LATE_SETTLE_MS || now - t0 >= CONFIG.MAX_WAIT_MS) {
+          const sel = selectOf(r);
+          const selectedOk = !sel || sel.value === value;
+          finish({ ok: selectedOk, reason: selectedOk ? '' : 'selection not applied' });
+        }
+      }
+      const iv = setInterval(check, 20);
+      watch();
+      setNativeSelect(select, opt);
+    });
+  }
+
+  // ---------- highlight ----------
+  function ensureStyle() {
+    if (document.getElementById('scmme-style')) return;
+    const st = document.createElement('style');
+    st.id = 'scmme-style';
+    const c = CONFIG.FLAG_CLASS;
+    st.textContent = 'tr.' + c + ', tr.' + c + ' > td, tr.' + c + ' > th { background-color: ' + CONFIG.HIGHLIGHT + ' !important; }';
+    (document.head || document.documentElement).appendChild(st);
+  }
+  function setFlag(tr, on) { if (tr) tr.classList.toggle(CONFIG.FLAG_CLASS, !!on); }
+
+  // ---------- main ----------
+  let running = false;
+
+  async function run() {
+    if (running) return;
+    running = true;
+    ensureStyle();
+    setStatus('running\u2026');
+    const summary = { changed: 0, flagged: 0, kept: 0, errors: 0 };
+    const flaggedKeys = [];
+    try {
+      const keys = beamRows().map((tr, i, rows) => rowKey(tr, rows));
+      if (!keys.length) { setStatus('no beam rows found'); return; }
+      for (let i = 0; i < keys.length; i++) {
+        try {
+          const r = await processRow(keys[i], i);
+          summary[r]++;
+          if (r === 'flagged') flaggedKeys.push(keys[i]);
+        } catch (e) { summary.errors++; log('row', i + 1, 'error', e && e.message); }
+      }
+      // Re-apply flags in case later row updates re-rendered earlier rows.
+      for (const k of flaggedKeys) setFlag(findRow(k), true);
+      setStatus('changed ' + summary.changed + ', flagged ' + summary.flagged + ', kept ' + summary.kept +
+        (summary.errors ? ', errors ' + summary.errors : '') + ' (not saved)');
+      log('done', JSON.stringify(summary));
+    } finally {
+      running = false;
+      syncPanelSoon();
+    }
+  }
+
+  // Returns 'changed' | 'flagged' | 'kept' | 'errors'.
+  async function processRow(key, i) {
+    let tr = findRow(key);
+    let select = selectOf(tr);
+    if (!tr || !select) { log('row', i + 1, ': row/select not found'); return 'errors'; }
+    setFlag(tr, false);
+
+    const initialValue = select.value;
+    const cur = plannedDose(tr);
+    if (cur == null) { log('row', i + 1, ': planned dose not readable'); return 'errors'; }
+    if (meaningful(tr)) { dbg('row', i + 1, 'current ok'); return 'kept'; }
+
+    const values = candidateOptions(select).map(o => o.value);
+    let target = null;
+    for (const v of values) {
+      tr = findRow(key); select = selectOf(tr);
+      if (!tr || !select) { log('row', i + 1, ': row lost'); return 'errors'; }
+      if (select.value !== v) {
+        const res = await chooseAndWait(key, v);
+        tr = findRow(key);
+        if (!res.ok) { log('row', i + 1, ': could not select a candidate:', res.reason); continue; }
+      }
+      dbg('row', i + 1, 'candidate dose', plannedDose(tr), 'passing', isPassing(tr));
+      if (meaningful(tr)) { target = v; break; }
+    }
+
+    tr = findRow(key); select = selectOf(tr);
+    if (!tr || !select) { log('row', i + 1, ': row lost'); return 'errors'; }
+
+    if (target != null) {
+      if (select.value !== target) {
+        const res = await chooseAndWait(key, target);
+        if (!res.ok) { log('row', i + 1, ': could not set final point'); return 'errors'; }
+      }
+      tr = findRow(key);
+      if (!meaningful(tr)) { log('row', i + 1, ': final check failed'); return 'errors'; }
+      return selectOf(tr).value === initialValue ? 'kept' : 'changed';
+    }
+
+    // No option > threshold: restore Default/Isocenter and flag.
+    const iso = isoOption(select, initialValue);
+    if (iso && select.value !== iso.value) {
+      const res = await chooseAndWait(key, iso.value);
+      if (!res.ok) log('row', i + 1, ': could not restore the default point');
+    }
+    setFlag(findRow(key), true);
+    return 'flagged';
+  }
+
+  // ---------- UI ----------
+  let statusEl = null;
+  function setStatus(t) { if (statusEl) statusEl.textContent = t; }
+
+  function addPanel() {
+    if (document.getElementById('scmme-panel')) return;
+    const p = document.createElement('div');
+    p.id = 'scmme-panel';
+    p.style.cssText = 'position:fixed;bottom:12px;right:12px;z-index:99999;display:flex;flex-direction:column;align-items:flex-end;gap:4px;font-family:sans-serif';
+    const b = document.createElement('button');
+    b.id = 'scmme-auto-btn';
+    b.type = 'button';
+    b.textContent = 'Auto Points (>' + CONFIG.THRESHOLD_GY + ' Gy)  v' + CONFIG.SCRIPT_VERSION;
+    b.title = 'Pick the first point with planned dose > ' + CONFIG.THRESHOLD_GY + ' Gy and a passing status for each beam. Nothing is saved.';
+    b.style.cssText = 'padding:10px 18px;font-size:16px;font-weight:bold;background:#2e7d32;color:#fff;border:2px solid #fff;border-radius:8px;box-shadow:0 3px 10px rgba(0,0,0,.4);cursor:pointer';
+    b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); run(); }, true);
+    statusEl = document.createElement('div');
+    statusEl.id = 'scmme-status';
+    statusEl.style.cssText = 'background:#fff;color:#222;border:1px solid #999;border-radius:4px;padding:2px 6px;font-size:12px;min-width:80px;text-align:right';
+    statusEl.textContent = 'ready';
+    p.appendChild(b); p.appendChild(statusEl);
+    document.body.appendChild(p);
+  }
+  function removePanel() { const p = document.getElementById('scmme-panel'); if (p) p.remove(); statusEl = null; }
+
+  // Show the button only when at least one beam-point select is visible.
+  const onPointsPage = () => beamRows().some(tr => vis(selectOf(tr)));
+  function syncPanel() {
+    if (running) return;
+    if (onPointsPage()) addPanel(); else removePanel();
+  }
+  let gateDebounce = null;
+  function syncPanelSoon() {
+    if (gateDebounce) clearTimeout(gateDebounce);
+    gateDebounce = setTimeout(syncPanel, CONFIG.GATE_DEBOUNCE_MS);
+  }
+
+  syncPanel();
+  const root = document.documentElement || document.body;
+  if (root && typeof MutationObserver === 'function') {
+    new MutationObserver(syncPanelSoon).observe(root, { childList: true, subtree: true, characterData: true });
+  }
+  window.addEventListener('hashchange', syncPanelSoon);
+  window.addEventListener('popstate', syncPanelSoon);
+  setInterval(syncPanel, CONFIG.GATE_INTERVAL_MS);
+
+  // Test hook (reads no PHI).
+  window.__scmme = { run, beamRows, plannedDose, CONFIG };
+})();
