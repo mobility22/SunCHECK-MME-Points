@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SunCHECK MME Points
 // @namespace    https://github.com/mobility22/SunCHECK-MME-Points
-// @version      0.8.1
+// @version      0.8.2
 // @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, scan all points and pick the one with planned dose > 2 Gy and a passing status that has the smallest |Relative Diff %|; if none passes, pick the best > 2 Gy point or restore the isocenter, and flag the row yellow. Never saves or submits.
 // @match        http://cnrrtrocperfx.rrt.ca.kp.org/*
 // @match        https://cnrrtrocperfx.rrt.ca.kp.org/*
@@ -34,7 +34,8 @@
  *     tie-breaker higher planned dose, then earlier RT Plan order.
  *   - The initially selected point is scanned too: Kept if it is the best, Changed if another wins.
  *   - No qualifying option, but some option > 2 Gy: select the best > 2 Gy option, flag yellow (>2 Gy failed).
- *   - No option > 2 Gy at all: restore Default/Isocenter, flag yellow (no >2 Gy).
+ *   - v0.8.2: No option > 2 Gy at all (Auto/Turbo): select the best passing option of any dose, flag yellow (<=2 Gy pass);
+ *     if nothing passes, select the best option overall (Default/Isocenter if none readable), flag yellow (no >2 Gy).
  *   - Nothing is saved or submitted.
  *
  * Conventions from mobility22/SunCHECK-HDR-Daily v1.24: native prototype value setter plus
@@ -47,7 +48,7 @@
 
   // ===================== CONFIG =====================
   const CONFIG = {
-    SCRIPT_VERSION: '0.8.1',
+    SCRIPT_VERSION: '0.8.2',
     TAG: '[SunCHECK MME]',
 
     THRESHOLD_GY: 2.0,
@@ -349,8 +350,8 @@
 
   // Modes: auto = smallest |Relative Diff %|; max = highest Planned Dose; turbo = first qualifying.
   const MODES = {
-    auto: { label: 'Auto', short: 'best pass >2 Gy', tip: 'Scan all points; among passing points > 2 Gy pick the smallest |Relative Diff %| (tie: higher dose, then earlier).' },
-    turbo: { label: 'Turbo', short: 'first pass >2 Gy', tip: 'Fast: keep the current point if it is passing and > 2 Gy, otherwise take the first passing point > 2 Gy in order.' },
+    auto: { label: 'Auto', short: 'best pass >2 Gy', tip: 'Scan all points; among passing points > 2 Gy pick the smallest |Relative Diff %| (tie: higher dose, then earlier). If no point is > 2 Gy, pick the best passing point of any dose (or the best overall if none passes) and flag yellow.' },
+    turbo: { label: 'Turbo', short: 'first pass >2 Gy', tip: 'Fast: keep the current point if it is passing and > 2 Gy, otherwise take the first passing point > 2 Gy in order. If no point is > 2 Gy, pick the best passing point of any dose (or the best overall if none passes) and flag yellow.' },
     pass: { label: 'Pass', short: 'Auto, then any pass', tip: 'Auto first: if any passing point is > 2 Gy, pick the best of those (smallest |Relative Diff %|, tie: higher dose, then earlier). Only if none is, drop the 2 Gy limit and pick the best passing point of any dose. If nothing passes at all, pick the best overall and flag yellow.' },
     max: { label: 'Max', short: 'highest dose', tip: 'Research: scan all points and pick the highest Planned Dose regardless of pass/fail (tie: passing first, then smaller |Relative Diff %|, then earlier). Flagged yellow if it did not pass.' },
     reset: { label: 'Reset', short: 'all to Isocenter', tip: 'Restore unlocked beams to Default/Isocenter and clear their yellow highlights. Locked beams are skipped. Other points are not scanned.' },
@@ -404,8 +405,8 @@
     let best = null;
     let bestHigh = null;   // best among options with planned dose > 2 Gy, passing or not
     let bestAny = null;    // Max mode: highest planned dose among all options, regardless of status
-    let bestPass = null;   // Pass mode: best passing option regardless of dose
-    let bestAll = null;    // Pass mode: best option overall
+    let bestPass = null;   // best passing option regardless of dose (Pass; Auto/Turbo Case B)
+    let bestAll = null;    // best option overall (Pass; Auto/Turbo Case B)
     let scanErrors = 0;
     for (let k = 0; k < values.length; k++) {
       const v = values[k];
@@ -420,7 +421,7 @@
       const passing = isPassing(tr);
       const rel = relDiff(tr);
       dbg('row', i + 1, 'candidate', k, 'dose', dose, 'passing', passing, 'rel', rel);
-      if (runMode === 'pass') {
+      if (runMode !== 'max') {
         const pc = { value: v, dose: dose == null ? -Infinity : dose, rel, order: k };
         if (betterCandidate(pc, bestAll, 'auto')) bestAll = pc;
         if (passing && betterCandidate(pc, bestPass, 'auto')) bestPass = pc;
@@ -473,14 +474,24 @@
       boardResult(key, 'flagged', { from: fromShort, reason: '>2 Gy failed' });
       return 'flagged';
     }
-    // Case B: no option is > 2 Gy: restore Default/Isocenter.
-    const iso = isoOption(select, initialValue);
-    if (iso && select.value !== iso.value) {
-      const res = await chooseAndWait(key, iso.value);
-      if (!res.ok) log('row', i + 1, ': could not restore the default point');
+    // Case B (v0.8.2): no option is > 2 Gy. Pick the best available point instead of always restoring
+    // Default/Isocenter, and keep the row flagged yellow for manual review.
+    let target = null, reason = 'no >2 Gy';
+    if (bestPass) {
+      target = bestPass.value;          // best passing point (all <= 2 Gy)
+      reason = '≤2 Gy pass';
+    } else if (bestAll) {
+      target = bestAll.value;           // nothing passes: best point overall
+    } else {
+      const iso = isoOption(select, initialValue);
+      target = iso ? iso.value : null;
+    }
+    if (target != null && select.value !== target) {
+      const res = await chooseAndWait(key, target);
+      if (!res.ok) log('row', i + 1, ': could not set the best available point');
     }
     setFlag(findRow(key), true);
-    boardResult(key, 'flagged', { from: fromShort, reason: 'no >2 Gy' });
+    boardResult(key, 'flagged', { from: fromShort, reason });
     return 'flagged';
   }
 
