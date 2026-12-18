@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SunCHECK MME Points
 // @namespace    https://github.com/mobility22/SunCHECK-MME-Points
-// @version      0.8.0
+// @version      0.8.1
 // @description  SunCHECK MME Beam Point Dose: for each beam whose planned point dose is <= 2 Gy, scan all points and pick the one with planned dose > 2 Gy and a passing status that has the smallest |Relative Diff %|; if none passes, pick the best > 2 Gy point or restore the isocenter, and flag the row yellow. Never saves or submits.
 // @match        http://cnrrtrocperfx.rrt.ca.kp.org/*
 // @match        https://cnrrtrocperfx.rrt.ca.kp.org/*
@@ -22,6 +22,8 @@
  *   tr > td.status-col | td.point-dose-fieldname (beam name) | td (spacer)
  *      | td > div.form-field > select.form-control.event-input.dicom-coordinates
  *             > optgroup[label="RT Plan"] > option...   (Default/Isocenter first, then p2, p3, ...)
+ *             v0.8.1: some plans also have other optgroups (e.g. "Structure Centroids", manually created
+ *             points), so ALL optgroups and top-level options of the select are scanned.
  *      | td (spacer) | td.text-center  Planned dose (Gy) | td.text-center Calculated | td spacer
  *      | td.text-center Rel diff % | td.text-center Abs diff | td spacer
  *      | td.text-center MU/Fx planned | calc | diff % | td canvas.toleranceGraph | ...
@@ -45,7 +47,7 @@
 
   // ===================== CONFIG =====================
   const CONFIG = {
-    SCRIPT_VERSION: '0.8.0',
+    SCRIPT_VERSION: '0.8.1',
     TAG: '[SunCHECK MME]',
 
     THRESHOLD_GY: 2.0,
@@ -57,7 +59,6 @@
     ROW_SELECT_SEL: 'select.dicom-coordinates',
     BEAM_NAME_SEL: 'td.point-dose-fieldname span',
     BEAM_NAME_CELL_SEL: 'td.point-dose-fieldname',
-    OPTGROUP_SEL: 'optgroup[label="RT Plan"]',
     DOSE_CELL_SEL: 'td.text-center',
     STATUS_CELL_SEL: 'td.status-col',
     STATUS_ICON_SEL: 'td.status-col .status-icon',
@@ -156,14 +157,16 @@
   }
 
   // ---------- options ----------
+  // All selectable options of the row's select, across ALL optgroups (RT Plan, Structure Centroids,
+  // manually created / DICOM points, ...) and any top-level options, in document order.
   function candidateOptions(select) {
-    const grp = select.querySelector(CONFIG.OPTGROUP_SEL);
-    const opts = grp ? [...grp.querySelectorAll('option')] : [...select.options];
-    return opts.filter(o => !o.disabled && String(o.value).trim() !== '');
+    return [...select.options].filter(o => !o.disabled && !(o.parentElement && o.parentElement.disabled) && String(o.value).trim() !== '');
   }
   function isoOption(select, fallbackValue) {
     const opts = candidateOptions(select);
-    return opts.find(o => CONFIG.ISO_OPTION_RE.test(norm(o.textContent))) ||
+    const inRtPlan = o => !!(o.parentElement && o.parentElement.tagName === 'OPTGROUP' && /rt\s*plan/i.test(o.parentElement.label || ''));
+    const isIso = o => CONFIG.ISO_OPTION_RE.test(norm(o.textContent));
+    return opts.find(o => inRtPlan(o) && isIso(o)) || opts.find(isIso) ||
       opts.find(o => o.value === fallbackValue) || null;
   }
 
